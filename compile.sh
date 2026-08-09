@@ -478,16 +478,14 @@ install_system_deps() {
 ensure_submodules() {
   step "Checking git submodules"
 
-  local need_update=0 module
-  while IFS= read -r module; do
-    [[ -z "$module" ]] && continue
-    if [[ ! -f "$REPO_DIR/$module/CMakeLists.txt" && \
-          ! -f "$REPO_DIR/$module/Makefile" && \
-          ! -f "$REPO_DIR/$module/Makefile.am" ]]; then
-      need_update=1
-      break
-    fi
-  done < <(git -C "$REPO_DIR" config -f "$REPO_DIR/.gitmodules" --get-regexp path 2>/dev/null | awk '{print $2}')
+  # "status" prefixes: '-' not initialized, '+' checked out at the wrong
+  # commit (e.g. after a superproject pull bumped a submodule pointer).
+  # A plain presence check would miss both after ensure_repo_up_to_date
+  # fast-forwards the repo, so this checks the actual pinned commit.
+  local need_update=0
+  if git -C "$REPO_DIR" submodule status --recursive 2>/dev/null | grep -qE '^[-+]'; then
+    need_update=1
+  fi
 
   if [[ $need_update -eq 0 && -f "$REPO_DIR/laf/misc/skia-tag.txt" ]]; then
     ok "Submodules already checked out"
@@ -662,6 +660,20 @@ run_build() {
 }
 
 # ── 8. Optional post-build install ─────────────────────────────────────
+# Copies src/ into dst/, removing anything in dst/ that no longer exists in
+# src/. Plain "cp -a" alone would never clean up files a newer build dropped
+# or renamed, and a single-file version check would miss resource-only
+# changes (e.g. a data/ file edited without recompiling), so this compares
+# and syncs the whole payload rather than just the aseprite binary.
+sync_install_dir() {
+  local src="$1" dst="$2" rel
+  mkdir -p "$dst"
+  while IFS= read -r -d '' rel; do
+    [[ -e "$src/$rel" ]] || rm -rf -- "$dst/$rel"
+  done < <(cd "$dst" && find . -mindepth 1 -print0)
+  cp -a "$src/." "$dst/"
+}
+
 maybe_install_bin() {
   if [[ $NO_INSTALL_BIN -eq 1 || $DRY_RUN -eq 1 ]]; then
     return
@@ -675,7 +687,10 @@ maybe_install_bin() {
 
   local dest="$BIN_INSTALL_DIR/aseprite"
   local dest_data="$DATA_INSTALL_DIR/aseprite"
-  if [[ -x "$dest_data" ]] && cmp -s "$src" "$dest_data"; then
+  local already_installed=0
+  [[ -x "$dest_data" ]] && already_installed=1
+
+  if [[ $already_installed -eq 1 ]] && diff -rq "$src_dir" "$DATA_INSTALL_DIR" &>/dev/null; then
     INSTALLED_BIN_PATH="$dest"
     return
   fi
@@ -684,14 +699,14 @@ maybe_install_bin() {
 
   if [[ $INSTALL_BIN -eq 0 ]]; then
     local prompt="Install the compiled binary to $dest?"
-    [[ -x "$dest_data" ]] && prompt="Installed binary is outdated. Update $dest?"
+    [[ $already_installed -eq 1 ]] && prompt="Installed binary is outdated. Update $dest?"
     ask_yn "$prompt" Y || { info "Not installing"; return; }
   fi
 
   # aseprite needs data/, gen/, icudtl.dat alongside the binary at runtime.
-  mkdir -p "$DATA_INSTALL_DIR" "$BIN_INSTALL_DIR"
-  [[ -e "$dest_data" ]] && info "Overwriting existing install at $DATA_INSTALL_DIR"
-  cp -a "$src_dir/." "$DATA_INSTALL_DIR/"
+  [[ $already_installed -eq 1 ]] && info "Updating existing install at $DATA_INSTALL_DIR"
+  mkdir -p "$BIN_INSTALL_DIR"
+  sync_install_dir "$src_dir" "$DATA_INSTALL_DIR"
   ln -sf "$dest_data" "$dest"
 
   if "$dest" --version &>/dev/null; then
