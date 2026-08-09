@@ -29,10 +29,15 @@ NO_CLONE=0
 KEEP_REPO=0
 DELETE_REPO=0
 CLONED_THIS_RUN=0
+AUTO_PULL=0
+NO_PULL=0
 BIN_INSTALL_DIR="${ASEPRITE_INSTALL_BIN_DIR:-$HOME/.local/bin}"
 DATA_INSTALL_DIR="${ASEPRITE_INSTALL_DATA_DIR:-$HOME/.local/share/aseprite}"
 INSTALL_BIN=0
 NO_INSTALL_BIN=0
+DESKTOP_ENTRY=0
+NO_DESKTOP_ENTRY=0
+INSTALLED_BIN_PATH=""
 
 # ── Colors (gated on TTY) ─────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -80,6 +85,8 @@ Usage: $(basename "$0") [options]
                        (default: https://github.com/aseprite/aseprite.git)
   --auto-clone        Clone the missing repo without asking
   --no-clone          Never offer to clone; fail if the repo is missing
+  --auto-pull         Pull an outdated repo without asking
+  --no-pull           Never check or pull for repo updates
   --debug             Build a Debug binary instead of RelWithDebInfo
   --jobs <N>          Parallel build jobs (default: all CPU cores)
   --skia-dir <path>   Use an existing Skia build instead of downloading one
@@ -89,6 +96,8 @@ Usage: $(basename "$0") [options]
   --bin-dir <path>    Where the "aseprite" symlink goes (default: ~/.local/bin)
   --install-bin       Install without asking
   --no-install-bin    Don't offer to install
+  --desktop-entry     Add the app menu entry without asking
+  --no-desktop-entry  Don't offer to add an app menu entry
   --keep-repo         Don't offer to delete the repo after a successful build
   --delete-repo       Delete the repo after a successful build without asking
   --skip-system-deps  Don't check/install OS packages
@@ -97,11 +106,10 @@ Usage: $(basename "$0") [options]
   --health            Report dependency/build status and exit
   -h, --help          Show this help
 
-After a successful build it asks [y/N] to install: the bin/ payload gets
-copied to ~/.local/share/aseprite and an "aseprite" symlink is placed in
---bin-dir. Then it asks [y/N] to delete the source checkout. Use
---no-install-bin/--install-bin and --keep-repo/--delete-repo to skip either
-prompt.
+Default answers: clone a missing repo (Y), pull an outdated repo (Y), install
+or update the binary (Y), add a desktop entry if none exists (Y), delete the
+source checkout afterward (N). Each has a flag pair above to skip its prompt
+and force the answer instead.
 
 Env overrides: ASEPRITE_REPO_DIR, ASEPRITE_REPO_URL, ASEPRITE_COMPILER_DEPS_DIR,
                ASEPRITE_COMPILER_BUILD_DIR, ASEPRITE_COMPILER_LOG_DIR, SKIA_DIR,
@@ -115,6 +123,8 @@ while [[ $# -gt 0 ]]; do
     --repo-url) CLONE_URL="$2"; shift 2 ;;
     --auto-clone) AUTO_CLONE=1; shift ;;
     --no-clone) NO_CLONE=1; shift ;;
+    --auto-pull) AUTO_PULL=1; shift ;;
+    --no-pull) NO_PULL=1; shift ;;
     --debug) BUILD_TYPE=Debug; BUILD_NAME=debug; shift ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --skia-dir) SKIA_DIR_OVERRIDE="$2"; shift 2 ;;
@@ -124,6 +134,8 @@ while [[ $# -gt 0 ]]; do
     --bin-dir) BIN_INSTALL_DIR="$2"; shift 2 ;;
     --install-bin) INSTALL_BIN=1; shift ;;
     --no-install-bin) NO_INSTALL_BIN=1; shift ;;
+    --desktop-entry) DESKTOP_ENTRY=1; shift ;;
+    --no-desktop-entry) NO_DESKTOP_ENTRY=1; shift ;;
     --keep-repo) KEEP_REPO=1; shift ;;
     --delete-repo) DELETE_REPO=1; shift ;;
     --skip-system-deps) SKIP_SYSTEM_DEPS=1; shift ;;
@@ -138,6 +150,8 @@ done
 [[ $AUTO_CLONE -eq 1 && $NO_CLONE -eq 1 ]] && die "--auto-clone and --no-clone are mutually exclusive."
 [[ $KEEP_REPO -eq 1 && $DELETE_REPO -eq 1 ]] && die "--keep-repo and --delete-repo are mutually exclusive."
 [[ $INSTALL_BIN -eq 1 && $NO_INSTALL_BIN -eq 1 ]] && die "--install-bin and --no-install-bin are mutually exclusive."
+[[ $DESKTOP_ENTRY -eq 1 && $NO_DESKTOP_ENTRY -eq 1 ]] && die "--desktop-entry and --no-desktop-entry are mutually exclusive."
+[[ $AUTO_PULL -eq 1 && $NO_PULL -eq 1 ]] && die "--auto-pull and --no-pull are mutually exclusive."
 
 mkdir -p "$DEPS_DIR" "$BUILD_ROOT" "$LOG_DIR" "$STATE_DIR"
 LOG_FILE="$LOG_DIR/build-$(date +%Y%m%d-%H%M%S).log"
@@ -278,6 +292,53 @@ locate_repo() {
 
   offer_clone "$default_dir" && return
   die "No Aseprite checkout found next to $SELF_DIR.\nClone it first: git clone --recursive $CLONE_URL \"$default_dir\"\nOr point at an existing one with --repo <path>, or re-run with --auto-clone."
+}
+
+ensure_repo_up_to_date() {
+  if [[ $CLONED_THIS_RUN -eq 1 || $NO_PULL -eq 1 || $DRY_RUN -eq 1 ]]; then
+    return
+  fi
+
+  step "Checking repo is up to date"
+
+  local branch
+  branch="$(git -C "$REPO_DIR" symbolic-ref --short -q HEAD)" || { info "Detached HEAD, skipping update check"; return; }
+
+  local upstream
+  upstream="$(git -C "$REPO_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)" || { info "No upstream tracking branch for '$branch', skipping update check"; return; }
+
+  if ! retry 3 5 -- git -C "$REPO_DIR" fetch --quiet; then
+    warn "Could not fetch from remote, skipping update check"
+    return
+  fi
+
+  local local_rev remote_rev base_rev
+  local_rev="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  remote_rev="$(git -C "$REPO_DIR" rev-parse "$upstream")"
+  if [[ "$local_rev" == "$remote_rev" ]]; then
+    ok "Repo is up to date"
+    return
+  fi
+
+  base_rev="$(git -C "$REPO_DIR" merge-base HEAD "$upstream")"
+  if [[ "$base_rev" != "$local_rev" ]]; then
+    warn "Local branch '$branch' has diverged from '$upstream', not pulling automatically"
+    return
+  fi
+
+  if git -C "$REPO_DIR" status --porcelain | grep -q .; then
+    warn "Repo is behind '$upstream' but has uncommitted changes, not pulling automatically"
+    return
+  fi
+
+  if [[ $AUTO_PULL -eq 0 ]]; then
+    ask_yn "Repo is behind $upstream. Pull latest changes?" Y || { info "Not pulling"; return; }
+  fi
+
+  if ! retry 3 5 -- git -C "$REPO_DIR" merge --ff-only "$upstream"; then
+    die "Failed to fast-forward to $upstream."
+  fi
+  ok "Updated to $(git -C "$REPO_DIR" rev-parse --short HEAD)"
 }
 
 # ── 2. Platform detection ─────────────────────────────────────────────
@@ -612,22 +673,30 @@ maybe_install_bin() {
     return
   fi
 
+  local dest="$BIN_INSTALL_DIR/aseprite"
+  local dest_data="$DATA_INSTALL_DIR/aseprite"
+  if [[ -x "$dest_data" ]] && cmp -s "$src" "$dest_data"; then
+    INSTALLED_BIN_PATH="$dest"
+    return
+  fi
+
   step "Install"
 
   if [[ $INSTALL_BIN -eq 0 ]]; then
-    ask_yn "Install the compiled binary to $BIN_INSTALL_DIR/aseprite?" N || { info "Not installing"; return; }
+    local prompt="Install the compiled binary to $dest?"
+    [[ -x "$dest_data" ]] && prompt="Installed binary is outdated. Update $dest?"
+    ask_yn "$prompt" Y || { info "Not installing"; return; }
   fi
 
   # aseprite needs data/, gen/, icudtl.dat alongside the binary at runtime.
   mkdir -p "$DATA_INSTALL_DIR" "$BIN_INSTALL_DIR"
-  [[ -e "$DATA_INSTALL_DIR/aseprite" ]] && info "Overwriting existing install at $DATA_INSTALL_DIR"
+  [[ -e "$dest_data" ]] && info "Overwriting existing install at $DATA_INSTALL_DIR"
   cp -a "$src_dir/." "$DATA_INSTALL_DIR/"
-
-  local dest="$BIN_INSTALL_DIR/aseprite"
-  ln -sf "$DATA_INSTALL_DIR/aseprite" "$dest"
+  ln -sf "$dest_data" "$dest"
 
   if "$dest" --version &>/dev/null; then
     ok "Installed to $DATA_INSTALL_DIR, linked from $dest"
+    INSTALLED_BIN_PATH="$dest"
   else
     warn "Installed to $DATA_INSTALL_DIR, linked from $dest, but '$dest --version' failed to run."
   fi
@@ -638,7 +707,74 @@ maybe_install_bin() {
   esac
 }
 
-# ── 9. Optional post-build cleanup ────────────────────────────────────
+# ── 9. Optional desktop entry ────────────────────────────────────────
+desktop_entry_exists() {
+  local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+  [[ -f "$data_home/applications/aseprite.desktop" ]] && return 0
+
+  local dir
+  local IFS=:
+  for dir in ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
+    [[ -f "$dir/applications/aseprite.desktop" ]] && return 0
+  done
+  return 1
+}
+
+maybe_create_desktop_entry() {
+  if [[ $NO_DESKTOP_ENTRY -eq 1 || $DRY_RUN -eq 1 || "$OS_NAME" != linux ]]; then
+    return
+  fi
+
+  [[ -n "$INSTALLED_BIN_PATH" ]] || return
+  desktop_entry_exists && return
+
+  step "Desktop entry"
+
+  if [[ $DESKTOP_ENTRY -eq 0 ]]; then
+    ask_yn "Add an app menu entry for Aseprite?" Y || { info "Not adding a desktop entry"; return; }
+  fi
+
+  local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+  local apps_dir="$data_home/applications"
+  local icon_theme_dir="$data_home/icons/hicolor"
+  local icon_src_dir="$REPO_DIR/data/icons"
+  local size have_icon=0
+
+  for size in 16 20 24 28 32 48 64 128 256; do
+    [[ -f "$icon_src_dir/ase${size}.png" ]] || continue
+    mkdir -p "$icon_theme_dir/${size}x${size}/apps"
+    cp "$icon_src_dir/ase${size}.png" "$icon_theme_dir/${size}x${size}/apps/aseprite.png"
+    have_icon=1
+  done
+
+  mkdir -p "$apps_dir"
+  cat > "$apps_dir/aseprite.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Aseprite
+GenericName=Sprite Editor
+Comment=Animated sprite editor and pixel art tool
+Icon=aseprite
+Categories=Graphics;2DGraphics;RasterGraphics
+Exec=$INSTALLED_BIN_PATH %U
+TryExec=$INSTALLED_BIN_PATH
+Terminal=false
+StartupNotify=false
+StartupWMClass=Aseprite
+MimeType=image/bmp;image/gif;image/jpeg;image/png;image/x-pcx;image/x-tga;image/vnd.microsoft.icon;video/x-flic;image/webp;image/x-aseprite;
+DESKTOP
+
+  command -v update-desktop-database &>/dev/null && update-desktop-database "$apps_dir" &>/dev/null
+  command -v gtk-update-icon-cache &>/dev/null && gtk-update-icon-cache -f -t "$icon_theme_dir" &>/dev/null
+
+  if [[ $have_icon -eq 1 ]]; then
+    ok "Created $apps_dir/aseprite.desktop with icon"
+  else
+    warn "Created $apps_dir/aseprite.desktop, but no icon found under $icon_src_dir"
+  fi
+}
+
+# ── 10. Optional post-build cleanup ──────────────────────────────────
 maybe_delete_repo() {
   if [[ $KEEP_REPO -eq 1 || $DRY_RUN -eq 1 ]]; then
     return
@@ -669,7 +805,7 @@ maybe_delete_repo() {
   info "The compiled binary and cached build/Skia files are untouched (they live under $SELF_DIR)."
 }
 
-# ── 10. Health check ───────────────────────────────────────────────────
+# ── 11. Health check ───────────────────────────────────────────────────
 health_check() {
   echo -e "${BOLD}${M}aseprite-compiler health check${NC}\n"
   local pass=0 fail=0
@@ -707,6 +843,18 @@ health_check() {
     fi
   done
 
+  if [[ -x "$BIN_INSTALL_DIR/aseprite" ]]; then
+    hc_ok "installed: $BIN_INSTALL_DIR/aseprite"
+  else
+    hc_warn "installed: not installed to $BIN_INSTALL_DIR"
+  fi
+
+  if desktop_entry_exists; then
+    hc_ok "desktop entry: present"
+  else
+    hc_warn "desktop entry: not created"
+  fi
+
   echo
   if [[ $fail -eq 0 ]]; then ok "All checks passed ($pass OK)"; else warn "$fail check(s) failed, $pass passed"; fi
   return $((fail > 0 ? 1 : 0))
@@ -730,6 +878,7 @@ main() {
     exit $?
   fi
 
+  ensure_repo_up_to_date
   install_system_deps
   ensure_submodules
   resolve_skia
@@ -746,6 +895,7 @@ main() {
   fi
 
   maybe_install_bin
+  maybe_create_desktop_entry
   maybe_delete_repo
 }
 
