@@ -1,0 +1,59 @@
+# This tool's own output
+deps/
+build/
+logs/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+# Ninja
+.ninja_log
+.ninja_deps
+build.ninja
+
+# Make
+Makefile
+
+# Object files and libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# Debug symbols
+*.dSYM/
+*.su
+
+# Crash dumps and cores
+core
+core.*
+*.dmp
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Misc
+*.log
+*.tmp
+*.bak
