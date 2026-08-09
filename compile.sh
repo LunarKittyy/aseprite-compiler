@@ -213,8 +213,7 @@ clone_repo_into() {
   retry 3 5 -- attempt_clone
 }
 
-# Offers to clone into $1. On yes (or --auto-clone), clones and sets REPO_DIR.
-# Returns 1 (without dying) if the user declines, so the caller can decide what's next.
+# On yes, clones into $1 and sets REPO_DIR. Returns 1 without dying on decline.
 offer_clone() {
   local dest="$1"
 
@@ -284,8 +283,7 @@ locate_repo() {
     die "Multiple Aseprite checkouts found next to $SELF_DIR: ${matches[*]}\nPick one with --repo <path>."
   fi
 
-  # Nothing found anywhere: offer to clone the default sibling location,
-  # unless something already occupies it (don't clobber unrelated content).
+  # Don't clobber if something already occupies the default sibling location.
   if [[ -e "$default_dir" ]]; then
     die "No Aseprite checkout found next to $SELF_DIR, and '$default_dir' already exists but isn't one.\nPoint at an existing checkout with --repo <path>, or move '$default_dir' aside."
   fi
@@ -478,10 +476,7 @@ install_system_deps() {
 ensure_submodules() {
   step "Checking git submodules"
 
-  # "status" prefixes: '-' not initialized, '+' checked out at the wrong
-  # commit (e.g. after a superproject pull bumped a submodule pointer).
-  # A plain presence check would miss both after ensure_repo_up_to_date
-  # fast-forwards the repo, so this checks the actual pinned commit.
+  # '-' prefix means uninitialized, '+' means checked out at the wrong commit.
   local need_update=0
   if git -C "$REPO_DIR" submodule status --recursive 2>/dev/null | grep -qE '^[-+]'; then
     need_update=1
@@ -660,11 +655,7 @@ run_build() {
 }
 
 # ── 8. Optional post-build install ─────────────────────────────────────
-# Copies src/ into dst/, removing anything in dst/ that no longer exists in
-# src/. Plain "cp -a" alone would never clean up files a newer build dropped
-# or renamed, and a single-file version check would miss resource-only
-# changes (e.g. a data/ file edited without recompiling), so this compares
-# and syncs the whole payload rather than just the aseprite binary.
+# Copies src/ into dst/, removing anything in dst/ not in src/.
 sync_install_dir() {
   local src="$1" dst="$2" rel
   mkdir -p "$dst"
